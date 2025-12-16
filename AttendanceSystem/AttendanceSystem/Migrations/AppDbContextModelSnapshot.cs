@@ -78,8 +78,7 @@ namespace AttendanceSystem.Migrations
                         .HasColumnType("int");
 
                     b.Property<string>("AdjustmentReason")
-                        .HasMaxLength(255)
-                        .HasColumnType("nvarchar(255)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<string>("AttendanceType")
                         .IsRequired()
@@ -95,8 +94,7 @@ namespace AttendanceSystem.Migrations
                         .HasColumnType("float");
 
                     b.Property<string>("CheckInPhotoUrl")
-                        .HasMaxLength(255)
-                        .HasColumnType("nvarchar(255)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<DateTime?>("CheckOut")
                         .HasColumnType("datetime2");
@@ -108,8 +106,7 @@ namespace AttendanceSystem.Migrations
                         .HasColumnType("float");
 
                     b.Property<string>("CheckOutPhotoUrl")
-                        .HasMaxLength(255)
-                        .HasColumnType("nvarchar(255)");
+                        .HasColumnType("nvarchar(max)");
 
                     b.Property<string>("DeviceInfo")
                         .IsRequired()
