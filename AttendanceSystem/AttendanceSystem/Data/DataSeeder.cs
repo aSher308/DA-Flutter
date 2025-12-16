@@ -6,10 +6,6 @@ namespace AttendanceSystem.Data
 {
     public static class DataSeeder
     {
-        // =========================================================================
-        // PHẦN 1: CODE CŨ CỦA BẠN (GIỮ NGUYÊN KHÔNG SỬA)
-        // =========================================================================
-
         public static async Task SeedRolesAsync(AppDbContext context)
         {
             if (!await context.Roles.AnyAsync())
@@ -101,10 +97,6 @@ namespace AttendanceSystem.Data
                 await context.SaveChangesAsync();
             }
         }
-
-        // =========================================================================
-        // PHẦN 2: CÁC HÀM NÂNG CẤP (THÊM DỮ LIỆU NHÂN VIÊN & CHẤM CÔNG)
-        // =========================================================================
 
         // 1. Hàm tạo thêm 10 nhân viên (Không đụng đến Admin cũ)
         public static async Task SeedEmployeesAsync(AppDbContext context)

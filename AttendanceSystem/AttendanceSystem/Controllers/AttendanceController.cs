@@ -1,8 +1,10 @@
 ﻿using AttendanceSystem.Attributes;
 using AttendanceSystem.DTOs;
+using AttendanceSystem.Exceptions;
 using AttendanceSystem.Services;
 using AttendanceSystem.Services.Interfaces;
 using Microsoft.AspNetCore.Mvc;
+using QRCoder;
 
 namespace AttendanceSystem.Controllers
 {
@@ -17,6 +19,48 @@ namespace AttendanceSystem.Controllers
         {
             _attendanceService = attendanceService;
             _accountService = accountService;
+        }
+
+        // --- API MỚI: TẠO ẢNH QR ĐỂ IN ---
+        [HttpGet("generate-qr")]
+        [RequireRole("Admin")] // Chỉ Admin mới được lấy mã
+        public IActionResult GenerateQRCode()
+        {
+            const string QR_CONTENT = "MyCompany_Secret_QR_2024"; // Khớp với Service
+
+            using (QRCodeGenerator qrGenerator = new QRCodeGenerator())
+            {
+                QRCodeData qrCodeData = qrGenerator.CreateQrCode(QR_CONTENT, QRCodeGenerator.ECCLevel.Q);
+
+                // Dùng PngByteQRCode để hỗ trợ đa nền tảng (không cần System.Drawing trên Linux)
+                PngByteQRCode qrCode = new PngByteQRCode(qrCodeData);
+                byte[] qrCodeImage = qrCode.GetGraphic(20);
+
+                return File(qrCodeImage, "image/png");
+            }
+        }
+
+        // --- API MỚI: CHECK-IN TỪ APP ---
+        [HttpPost("check-in/qr")]
+        [RequireRole("User")]
+        public async Task<IActionResult> CheckInQR([FromBody] AttendanceQRCodeRequest request)
+        {
+            var userId = HttpContext.Session.GetInt32("UserId");
+            if (userId == null) return Unauthorized();
+
+            try
+            {
+                var result = await _attendanceService.CheckInByQRCodeAsync(userId.Value, request);
+                return Ok(result);
+            }
+            catch (AppException ex)
+            {
+                return BadRequest(new { message = ex.Message });
+            }
+            catch (Exception ex)
+            {
+                return StatusCode(500, new { message = "Lỗi hệ thống: " + ex.Message });
+            }
         }
         // Check-in
         [HttpPost("check-in")]

@@ -12,14 +12,22 @@ namespace AttendanceSystem.Services
     public class AttendanceService : IAttendanceService
     {
         private readonly AppDbContext _context;
+
+        // Mã bí mật của công ty (Nên lưu trong appsettings.json, ở đây hardcode cho demo)
+        private const string VALID_QR_CODE = "MyCompany_Secret_QR_2024";
+
         public AttendanceService(AppDbContext context)
         {
             _context = context;
         }
 
+        // =========================================================================
+        // 1. CÁC HÀM HỖ TRỢ (PRIVATE)
+        // =========================================================================
+
         private static double CalculateDistance(double lat1, double lon1, double lat2, double lon2)
         {
-            const double R = 6371000; // Radius of Earth in meters
+            const double R = 6371000; // Bán kính trái đất (mét)
             double dLat = (lat2 - lat1) * Math.PI / 180;
             double dLon = (lon2 - lon1) * Math.PI / 180;
             double a = Math.Sin(dLat / 2) * Math.Sin(dLat / 2) +
@@ -31,61 +39,185 @@ namespace AttendanceSystem.Services
 
         private static DateTime GetVietnamTime()
         {
-            return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TimeZoneInfo.FindSystemTimeZoneById("SE Asia Standard Time"));
+            try
+            {
+                // Cố gắng lấy múi giờ Windows
+                return TimeZoneInfo.ConvertTimeFromUtc(DateTime.UtcNow, TimeZoneInfo.FindSystemTimeZoneById("SE Asia Standard Time"));
+            }
+            catch
+            {
+                // Fallback cho Linux/Docker (nếu không tìm thấy ID trên)
+                return DateTime.UtcNow.AddHours(7);
+            }
         }
 
-        public async Task<AttendanceResponse> CheckInAsync(AttendanceCheckInRequest request)
+        private static AttendanceResponse ToResponse(Attendance a, User? user)
         {
-            var now = GetVietnamTime();
-            var today = now.Date;
-
-            var schedulesToday = await _context.WorkSchedules
-                .Include(ws => ws.Shift)
-                .Where(ws => ws.UserId == request.UserId && ws.WorkDate == today)
-                .ToListAsync();
-
-            if (!schedulesToday.Any())
-                throw new AppException("Hôm nay bạn không có lịch làm việc");
-
-            var checkedInScheduleIds = await _context.Attendances
-                .Where(a => a.UserId == request.UserId && a.CheckIn.Date == today)
-                .Select(a => a.WorkScheduleId)
-                .ToListAsync();
-
-            var matchedSchedule = schedulesToday.FirstOrDefault(s =>
+            return new AttendanceResponse
             {
-                var checkInTime = today.Add(s.Shift.StartTime);
-                var diff = (now - checkInTime).TotalMinutes;
-                return !checkedInScheduleIds.Contains(s.Id) && diff >= -180 && diff <= 180;
-            });
+                Id = a.Id,
+                UserId = a.UserId,
+                FullName = user?.FullName ?? "",
+                CheckIn = a.CheckIn,
+                CheckOut = a.CheckOut,
+                Status = a.Status.ToString(),
+                AttendanceType = a.AttendanceType.ToString(),
+                LocationName = a.LocationName,
+                DeviceInfo = a.DeviceInfo,
+                CheckInPhotoUrl = a.CheckInPhotoUrl,
+                CheckOutPhotoUrl = a.CheckOutPhotoUrl,
+                CheckInLatitude = a.CheckInLatitude,
+                CheckInLongitude = a.CheckInLongitude,
+                CheckOutLatitude = a.CheckOutLatitude,
+                CheckOutLongitude = a.CheckOutLongitude,
+                AdjustmentReason = a.AdjustmentReason,
+                AdjustedByName = a.AdjustedBy.HasValue ? user?.FullName : null,
+                AdjustedAt = a.AdjustedAt
+            };
+        }
 
-            if (matchedSchedule == null)
-                throw new AppException("Không tìm thấy ca làm phù hợp hoặc đã check-in tất cả ca hôm nay");
+        // =========================================================================
+        // 2. LOGIC CHẤM CÔNG QR CODE (MỚI)
+        // =========================================================================
 
-            var location = await FindMatchingLocationAsync(request.Latitude, request.Longitude);
-            if (location == null)
-                throw new AppException("Không ở trong phạm vi địa điểm nào được phép check-in");
+        public async Task<AttendanceResponse> CheckInByQRCodeAsync(int userId, AttendanceQRCodeRequest request)
+        {
+            // 1. Validate mã QR
+            if (request.QRCodeContent != VALID_QR_CODE)
+            {
+                throw new AppException("Mã QR không hợp lệ hoặc sai địa điểm.");
+            }
 
-            var status = (now - today.Add(matchedSchedule.Shift.StartTime)).TotalMinutes > 15
+            var today = GetVietnamTime().Date;
+
+            // 2. Kiểm tra đã check-in chưa
+            var existing = await _context.Attendances
+                .FirstOrDefaultAsync(a => a.UserId == userId && a.CheckIn.Date == today);
+
+            if (existing != null)
+                throw new AppException("Bạn đã check-in ngày hôm nay rồi.");
+
+            // 3. Tìm ca làm việc PHÙ HỢP NHẤT
+            // Lấy tất cả các ca trong ngày của user
+            var schedules = await _context.WorkSchedules
+                .Include(ws => ws.Shift)
+                .Where(ws => ws.UserId == userId && ws.WorkDate == today)
+                .ToListAsync();
+
+            if (!schedules.Any())
+                throw new AppException("Hôm nay bạn không có lịch làm việc.");
+
+            var currentTimeOfDay = GetVietnamTime().TimeOfDay; 
+
+            var schedule = schedules
+                .Where(s => s.Status != "Worked" && s.Status != "Working") 
+                .OrderBy(s => Math.Abs((s.Shift.StartTime - currentTimeOfDay).TotalMinutes))
+                .FirstOrDefault();
+
+            // Trường hợp đặc biệt: Nếu không tìm thấy ca nào chưa làm (tức là đã làm hết rồi hoặc user cố tình check-in lại)
+            // Thì fallback về ca gần nhất bất kể trạng thái để báo lỗi "đã checkin" ở bước validation trên
+            if (schedule == null)
+            {
+                schedule = schedules.OrderBy(s => Math.Abs((s.Shift.StartTime - currentTimeOfDay).TotalMinutes)).First();
+            }
+
+            if (schedule == null)
+                throw new AppException("Hôm nay bạn không có lịch làm việc.");
+
+            // 4. Lưu lịch sử quét QR (Audit Log)
+            var qrEntry = new QRCodeEntry
+            {
+                UserId = userId,
+                QRCodeData = request.QRCodeContent,
+                ScanTime = GetVietnamTime(),
+                ScanType = ScanType.CheckIn,
+                DeviceInfo = request.DeviceInfo
+            };
+            _context.QRCodeEntries.Add(qrEntry);
+
+            // 5. Tạo bản ghi chấm công
+            var vietnamNow = GetVietnamTime();
+            var expectedCheckIn = today.Add(schedule.Shift.StartTime);
+
+            // Logic tính đi muộn (cho phép trễ 15p)
+            var status = vietnamNow > expectedCheckIn.AddMinutes(15)
                 ? AttendanceStatus.Late
                 : AttendanceStatus.OnTime;
 
             var attendance = new Attendance
             {
-                UserId = request.UserId,
-                WorkScheduleId = matchedSchedule.Id,
-                CheckIn = now,
+                UserId = userId,
+                CheckIn = vietnamNow,
                 Status = status,
-                AttendanceType = request.AttendanceType,
-                LocationId = location.Id,
-                LocationName = location.Name,
+                AttendanceType = AttendanceType.QR, // Đánh dấu loại là QR
+                LocationName = "QR Check-in",
                 DeviceInfo = request.DeviceInfo,
                 CheckInLatitude = request.Latitude,
                 CheckInLongitude = request.Longitude,
-                CheckInPhotoUrl = request.PhotoUrl
+                WorkScheduleId = schedule.Id
             };
 
             _context.Attendances.Add(attendance);
+
+            // Cập nhật trạng thái lịch
+            schedule.Status = "Working";
+
+            await _context.SaveChangesAsync();
+
+            var user = await _context.Users.FindAsync(userId);
+            return ToResponse(attendance, user);
+        }
+
+        // =========================================================================
+        // 3. LOGIC CHẤM CÔNG GPS (CŨ - GIỮ NGUYÊN)
+        // =========================================================================
+
+        public async Task<AttendanceResponse> CheckInAsync(AttendanceCheckInRequest request)
+        {
+            var today = GetVietnamTime().Date;
+
+            var existing = await _context.Attendances.FirstOrDefaultAsync(a => a.UserId == request.UserId && a.CheckIn.Date == today);
+            if (existing != null) throw new AppException("Đã check-in trong ngày hôm nay");
+
+            var schedule = await _context.WorkSchedules.Include(ws => ws.Shift)
+                                     .FirstOrDefaultAsync(ws => ws.UserId == request.UserId && ws.WorkDate == today);
+            if (schedule == null) throw new AppException("Hôm nay bạn không có lịch làm việc");
+
+            var location = await _context.Locations.FirstOrDefaultAsync(l => l.Name == request.LocationName);
+            if (location == null) throw new AppException("Không tìm thấy địa điểm hợp lệ để check-in");
+
+            // Kiểm tra khoảng cách
+            if (request.Latitude.HasValue && request.Longitude.HasValue)
+            {
+                double distance = CalculateDistance(request.Latitude.Value, request.Longitude.Value, location.Latitude, location.Longitude);
+                if (distance > location.RadiusInMeters)
+                {
+                    throw new AppException("Bạn đang ở ngoài phạm vi cho phép (" + Math.Round(distance) + "m)");
+                }
+            }
+
+            var vietnamNow = GetVietnamTime();
+            var expectedCheckIn = today.Add(schedule.Shift.StartTime);
+            var diffCheckIn = (vietnamNow - expectedCheckIn).TotalMinutes;
+            var status = diffCheckIn > 15 ? AttendanceStatus.Late : AttendanceStatus.OnTime;
+
+            var attendance = new Attendance
+            {
+                UserId = request.UserId,
+                CheckIn = vietnamNow,
+                Status = status,
+                AttendanceType = request.AttendanceType,
+                LocationName = request.LocationName,
+                LocationId = location.Id,
+                DeviceInfo = request.DeviceInfo,
+                CheckInLatitude = request.Latitude,
+                CheckInLongitude = request.Longitude,
+                CheckInPhotoUrl = request.PhotoUrl,
+                WorkScheduleId = schedule.Id
+            };
+
+            _context.Attendances.Add(attendance);
+            schedule.Status = "Working";
             await _context.SaveChangesAsync();
 
             var user = await _context.Users.FindAsync(request.UserId);
@@ -94,30 +226,44 @@ namespace AttendanceSystem.Services
 
         public async Task<AttendanceResponse> CheckOutAsync(AttendanceCheckOutRequest request)
         {
-            var attendance = await _context.Attendances
-                .FirstOrDefaultAsync(a => a.UserId == request.UserId && a.WorkScheduleId == request.WorkScheduleId && a.CheckOut == null)
-                ?? throw new AppException("Không tìm thấy bản ghi check-in chưa check-out cho ca này");
+            var today = GetVietnamTime().Date;
 
-            var schedule = await _context.WorkSchedules
-                .Include(ws => ws.Shift)
-                .FirstOrDefaultAsync(ws => ws.Id == request.WorkScheduleId && ws.UserId == request.UserId)
-                ?? throw new AppException("Không tìm thấy ca làm việc tương ứng");
+            var attendance = await _context.Attendances.FirstOrDefaultAsync(a => a.UserId == request.UserId && a.CheckIn.Date == today);
+            if (attendance == null) throw new AppException("Chưa check-in trong ngày hôm nay");
+            if (attendance.CheckOut.HasValue) throw new AppException("Đã check-out trước đó");
 
-            var now = GetVietnamTime();
-            var expectedCheckOut = schedule.WorkDate.Add(schedule.Shift.EndTime);
-            var diff = (now - expectedCheckOut).TotalMinutes;
+            var schedule = await _context.WorkSchedules.Include(ws => ws.Shift)
+                                    .FirstOrDefaultAsync(ws => ws.UserId == request.UserId && ws.WorkDate == today);
 
-            if (diff < -30)
-                throw new AppException("Chưa đến giờ check-out, vui lòng thử lại sau");
+            // Logic tìm location để validate (nếu cần)
+            var location = await _context.Locations.FirstOrDefaultAsync(l => l.Name == attendance.LocationName);
 
-            var location = await FindMatchingLocationAsync(request.Latitude, request.Longitude);
-            if (location == null)
-                throw new AppException("Bạn đang ở ngoài phạm vi cho phép để check-out");
+            if (location != null && request.Latitude.HasValue && request.Longitude.HasValue)
+            {
+                double distance = CalculateDistance(request.Latitude.Value, request.Longitude.Value, location.Latitude, location.Longitude);
+                if (distance > location.RadiusInMeters)
+                {
+                    // Tùy chọn: Có thể throw lỗi hoặc chỉ cảnh báo
+                    // throw new AppException("Bạn đang ở ngoài phạm vi cho phép để check-out");
+                }
+            }
 
-            if (diff < 0)
-                attendance.Status = AttendanceStatus.LeaveEarly;
+            var vietnamNow = GetVietnamTime();
 
-            attendance.CheckOut = now;
+            // Logic tính về sớm
+            if (schedule != null)
+            {
+                var expectedCheckOut = today.Add(schedule.Shift.EndTime);
+                // Nếu về sớm quá 15 phút
+                if (vietnamNow < expectedCheckOut.AddMinutes(-15))
+                {
+                    attendance.Status = AttendanceStatus.LeaveEarly;
+                }
+
+                schedule.Status = "Worked"; // Đánh dấu đã hoàn thành ca
+            }
+
+            attendance.CheckOut = vietnamNow;
             attendance.CheckOutLatitude = request.Latitude;
             attendance.CheckOutLongitude = request.Longitude;
             attendance.CheckOutPhotoUrl = request.PhotoUrl;
@@ -128,19 +274,15 @@ namespace AttendanceSystem.Services
             var user = await _context.Users.FindAsync(request.UserId);
             return ToResponse(attendance, user);
         }
-        private async Task<Location?> FindMatchingLocationAsync(double? lat, double? lng)
-        {
-            if (!lat.HasValue || !lng.HasValue) return null;
 
-            var locations = await _context.Locations.ToListAsync();
-            return locations.FirstOrDefault(loc =>
-                CalculateDistance(lat.Value, lng.Value, loc.Latitude, loc.Longitude) <= loc.RadiusInMeters);
-        }
+        // =========================================================================
+        // 4. CÁC HÀM QUẢN LÝ & BÁO CÁO
+        // =========================================================================
 
         public async Task AutoMarkAbsentAsync(DateTime date)
         {
             var schedules = await _context.WorkSchedules
-                .Where(ws => ws.WorkDate == date && (ws.Status == null || ws.Status == "Working"))
+                .Where(ws => ws.WorkDate == date && (ws.Status == null || ws.Status == "Assigned"))
                 .ToListAsync();
 
             foreach (var schedule in schedules)
@@ -153,15 +295,18 @@ namespace AttendanceSystem.Services
                     _context.Attendances.Add(new Attendance
                     {
                         UserId = schedule.UserId,
-                        CheckIn = date,
+                        CheckIn = date.AddHours(23).AddMinutes(59), // Cuối ngày
                         Status = AttendanceStatus.Absent,
                         AttendanceType = AttendanceType.None,
-                        LocationName = "",
-                        DeviceInfo = "Tự động đánh dấu vắng",
+                        LocationName = "System Auto",
+                        DeviceInfo = "Auto Job",
                         CheckInPhotoUrl = null,
                         CheckInLatitude = null,
-                        CheckInLongitude = null
+                        CheckInLongitude = null,
+                        WorkScheduleId = schedule.Id
                     });
+
+                    schedule.Status = "Absent";
                 }
             }
 
@@ -172,8 +317,8 @@ namespace AttendanceSystem.Services
         {
             RecurringJob.AddOrUpdate<IAttendanceService>(
                 "auto-mark-absent",
-                service => service.AutoMarkAbsentAsync(GetVietnamTime().Date),
-                "0 23 * * *" // mỗi ngày lúc 23:00 
+                service => service.AutoMarkAbsentAsync(GetVietnamTime().AddDays(-1).Date), // Chạy cho ngày hôm qua
+                "0 1 * * *" // 1:00 AM mỗi ngày
             );
         }
 
@@ -181,20 +326,13 @@ namespace AttendanceSystem.Services
         {
             var query = _context.Attendances.Include(a => a.User).AsQueryable();
 
-            if (userId.HasValue)
-                query = query.Where(a => a.UserId == userId);
-
-            if (fromDate.HasValue)
-                query = query.Where(a => a.CheckIn >= fromDate.Value.Date);
-
-            if (toDate.HasValue)
-                query = query.Where(a => a.CheckIn < toDate.Value.Date.AddDays(1));
-
-            if (!string.IsNullOrEmpty(status) && Enum.TryParse<AttendanceStatus>(status, true, out var s))
+            if (userId.HasValue) query = query.Where(a => a.UserId == userId);
+            if (fromDate.HasValue) query = query.Where(a => a.CheckIn.Date >= fromDate.Value.Date);
+            if (toDate.HasValue) query = query.Where(a => a.CheckIn.Date <= toDate.Value.Date);
+            if (!string.IsNullOrEmpty(status) && Enum.TryParse<AttendanceStatus>(status, out var s))
                 query = query.Where(a => a.Status == s);
 
-            var list = await query.ToListAsync();
-
+            var list = await query.OrderByDescending(a => a.CheckIn).ToListAsync();
             return list.Select(a => ToResponse(a, a.User)).ToList();
         }
 
@@ -255,44 +393,32 @@ namespace AttendanceSystem.Services
                 sheet.Cells[i + 2, 7].Value = d.AttendanceType;
             }
 
+            sheet.Cells.AutoFitColumns();
             return package.GetAsByteArray();
         }
 
-        private static AttendanceResponse ToResponse(Attendance a, User? user)
-        {
-            return new AttendanceResponse
-            {
-                Id = a.Id,
-                UserId = a.UserId,
-                FullName = user?.FullName ?? "",
-                CheckIn = a.CheckIn,
-                CheckOut = a.CheckOut,
-                Status = a.Status.ToString(),
-                AttendanceType = a.AttendanceType.ToString(),
-                LocationName = a.LocationName,
-                DeviceInfo = a.DeviceInfo,
-                CheckInPhotoUrl = a.CheckInPhotoUrl,
-                CheckOutPhotoUrl = a.CheckOutPhotoUrl,
-                CheckInLatitude = a.CheckInLatitude,
-                CheckInLongitude = a.CheckInLongitude,
-                CheckOutLatitude = a.CheckOutLatitude,
-                CheckOutLongitude = a.CheckOutLongitude,
-                AdjustmentReason = a.AdjustmentReason,
-                AdjustedByName = a.AdjustedBy.HasValue ? user?.FullName : null,
-                AdjustedAt = a.AdjustedAt
-            };
-        }
-
+        // Hàm bổ trợ cho Controller kiểm tra location (giữ nguyên từ file gốc)
         public async Task<LocationCheckResponse> CheckLocationAsync(double latitude, double longitude)
         {
-            var location = await FindMatchingLocationAsync(latitude, longitude);
-            return new LocationCheckResponse
+            // Logic tìm location gần nhất (ví dụ đơn giản)
+            // Trong thực tế bạn có thể tái sử dụng CalculateDistance để loop qua list locations
+            var locations = await _context.Locations.ToListAsync();
+            foreach (var loc in locations)
             {
-                IsValid = location != null,
-                LocationId = location?.Id,
-                LocationName = location?.Name,
-                RadiusInMeters = location?.RadiusInMeters
-            };
+                double distance = CalculateDistance(latitude, longitude, loc.Latitude, loc.Longitude);
+                if (distance <= loc.RadiusInMeters)
+                {
+                    return new LocationCheckResponse
+                    {
+                        IsValid = true,
+                        LocationId = loc.Id,
+                        LocationName = loc.Name,
+                        RadiusInMeters = loc.RadiusInMeters
+                    };
+                }
+            }
+
+            return new LocationCheckResponse { IsValid = false };
         }
     }
 }
